@@ -12,7 +12,8 @@
                      eval, no plugins, and no request to any origin not listed in connect-src.
         connect-src  Microsoft Graph (SharePoint lists/files, /me), Microsoft sign-in (MSAL token
                      calls), the receipt reader (receipt-processor), the Dashboard
-                     (roster-check -> reader pass), the Supabase edge function (external claims).
+                     (roster-check emails a code -> roster-verify returns the pass), the Supabase
+                     edge function (external claims, which require that pass).
         frame-src    login.microsoftonline.com: MSAL's hidden silent-sign-in frame.
         img-src      self (logo), data:, blob: (receipt photos picked on the device).
       frame-ancestors is not honoured in a <meta>; GitHub Pages cannot send the header.
@@ -1249,6 +1250,7 @@
         <div class="card-title">Your Information</div>
         <div style="font-size:13px; color:var(--text-light); margin-bottom:12px;">
             Because you're submitting without signing in, we need your contact details so the approver can reach you.
+            We'll email you a 6-digit code to confirm your address before the claim is sent.
         </div>
         <div class="field">
             <label>Full Name</label>
@@ -1256,8 +1258,19 @@
         </div>
         <div class="field">
             <label>Email Address</label>
-            <input type="email" id="externalEmail" placeholder="you@example.com" onchange="checkExternalRoster()">
-            <div id="extEmailNotice" class="committee-notice" style="display:none; margin-top:8px;"></div>
+            <input type="email" id="externalEmail" placeholder="you@example.com" autocomplete="email"
+                   oninput="onExternalEmailEdited()" onchange="onExternalEmailEdited()">
+            <div id="extEmailNotice" class="committee-notice" role="status" aria-live="polite" style="display:none; margin-top:8px;"></div>
+            <button type="button" id="extSendCodeBtn" class="btn btn-outline" style="margin-top:8px;"
+                    onclick="sendExternalCode()">Send me a code</button>
+        </div>
+        <div class="field" id="extCodeRow" style="display:none;">
+            <label for="externalCode">Code from the email</label>
+            <input type="text" id="externalCode" inputmode="numeric" autocomplete="one-time-code"
+                   maxlength="12" placeholder="123 456" oninput="onExternalCodeInput()">
+            <button type="button" id="extVerifyBtn" class="btn btn-primary" style="margin-top:8px;"
+                    onclick="verifyExternalCode()">Confirm code</button>
+            <button type="button" class="link-btn" style="margin-top:4px;" onclick="sendExternalCode()">Send a new code</button>
         </div>
     </div>
 
@@ -2004,8 +2017,7 @@
         if (hasDraft && !confirm('Start over? What you have entered on this claim will be discarded.')) return;
         committeeChoice = null;
         isExternalMode = false;
-        rosterState = null;
-        showExtEmailNotice('');
+        resetExternalVerify();
         resetForm();
         hideAllReceiptViews();
         document.getElementById('externalSubmitterCard').style.display = 'none';
@@ -2019,19 +2031,20 @@
         document.getElementById('claimCategory').value = radio.value;
     }
 
-    // ========== RECEIPT READER FOR COMMITTEE MEMBERS (no account) ==========
-    // The reader is paid per use, so a person without a district login gets it
-    // only if their address is on that committee's list. The Dashboard answers
-    // that question and, if yes, hands back a short-lived pass (the page never
-    // sees a roster). If the address is not on the list the claim goes ahead
-    // exactly as before — photo attached to the line, total typed by hand — and
-    // the reader is never called.
+    // ========== EMAIL CONFIRMATION FOR COMMITTEE MEMBERS (no account) ==========
+    // A person without a district login proves they control the address they typed:
+    //   1. "Send me a code"  -> POST roster-check. If the address is on that committee's list
+    //      a 6-digit code is emailed. The answer is the SAME either way, so this page never
+    //      knows (and must never imply) whether the address is on a list.
+    //   2. the code          -> POST roster-verify -> a short-lived pass.
+    // The pass (kept in memory only) lets the receipt reader run, and the claim endpoint
+    // REQUIRES it: the claim is filed under the confirmed address, not whatever is typed.
     const ROSTER_CHECK_URL = 'https://dashboard.canadianmidwest.ca/api/receipts/roster-check';
-    const UNKNOWN_EMAIL_NOTICE =
-        "We don't see this email on our committee lists. Your claim will still be submitted, " +
-        'and the office will confirm it before it is processed.';
-    // state: 'recognised' (pass held) | 'unknown' (not on the list) | 'unavailable' (could not ask)
-    let rosterState = null;   // { email, committee, state, pass, expiresAt }
+    const ROSTER_VERIFY_URL = 'https://dashboard.canadianmidwest.ca/api/receipts/roster-verify';
+    const NO_CODE_HELP = "No code after a few minutes? Check your junk folder, or email the District Ministry Centre office and we will enter the claim for you.";
+    // state: 'code_sent' (waiting for the code) | 'verified' (pass held)
+    let rosterState = null;   // { email, committee, state, pass?, expiresAt? }
+    let rosterBusy = false;
 
     function externalEmailValue() {
         return (document.getElementById('externalEmail').value || '').trim().toLowerCase();
@@ -2044,50 +2057,120 @@
         el.style.display = text ? 'block' : 'none';
     }
 
-    async function checkExternalRoster() {
-        if (!isExternalMode) return;
-        const email = externalEmailValue();
+    /** The pass, if one is held for the address and committee on screen and has 2+ minutes left. */
+    function verifiedPass() {
+        if (!rosterState || rosterState.state !== 'verified') return null;
+        if (rosterState.email !== externalEmailValue() || rosterState.committee !== committeeChoice) return null;
+        if (!(rosterState.expiresAt > Date.now() + 120000)) return null;
+        return rosterState.pass;
+    }
+
+    /** Show the send button / code row / confirmed state to match rosterState. */
+    function renderExternalVerify() {
+        const verified = !!verifiedPass();
+        const waiting = !!rosterState && rosterState.state === 'code_sent';
+        document.getElementById('extSendCodeBtn').style.display = verified || waiting ? 'none' : '';
+        document.getElementById('extCodeRow').style.display = waiting ? 'block' : 'none';
+    }
+
+    function resetExternalVerify() {
+        rosterState = null;
+        const code = document.getElementById('externalCode');
+        if (code) code.value = '';
         showExtEmailNotice('');
-        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !isCommitteeLocked()) { rosterState = null; return; }
+        renderExternalVerify();
+    }
+
+    // Editing the address after a code was sent or confirmed starts over for the new address.
+    function onExternalEmailEdited() {
+        if (!rosterState) return;
+        if (rosterState.email !== externalEmailValue() || rosterState.committee !== committeeChoice) resetExternalVerify();
+    }
+
+    async function sendExternalCode() {
+        if (!isExternalMode || rosterBusy) return;
+        const email = externalEmailValue();
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { showExtEmailNotice('Please check the email address.'); return; }
+        if (!isCommitteeLocked()) return;
         const committee = committeeChoice;
-        if (rosterState && rosterState.email === email && rosterState.committee === committee &&
-            (rosterState.state !== 'recognised' || rosterState.expiresAt > Date.now() + 60000)) {
-            if (rosterState.state === 'unknown') showExtEmailNotice(UNKNOWN_EMAIL_NOTICE);
-            return;
-        }
+        rosterBusy = true;
+        const btn = document.getElementById('extSendCodeBtn');
+        btn.disabled = true;
         try {
             const res = await fetch(ROSTER_CHECK_URL, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ email, committee }),
             });
+            if (externalEmailValue() !== email || committeeChoice !== committee) return;   // edited while we waited
+            if (res.status === 429) { showExtEmailNotice('Too many tries just now. Please wait a few minutes and try again.'); return; }
+            if (res.status === 400) { showExtEmailNotice('Please check the email address.'); return; }
             if (!res.ok) throw new Error('ROSTER_HTTP_' + res.status);
-            const d = await res.json();
-            // The person may have edited the field while we waited.
-            if (externalEmailValue() !== email || committeeChoice !== committee) return;
-            if (d.recognised === true && typeof d.pass === 'string') {
-                rosterState = { email, committee, state: 'recognised', pass: d.pass, expiresAt: Date.parse(d.expiresAt) || (Date.now() + 3600000) };
-            } else {
-                rosterState = { email, committee, state: 'unknown' };
-                showExtEmailNotice(UNKNOWN_EMAIL_NOTICE);
-            }
+            rosterState = { email, committee, state: 'code_sent' };
+            document.getElementById('externalCode').value = '';
+            showExtEmailNotice(
+                "If that address is on the " + committee + " list, a code is on its way from the Canadian Midwest District office. " +
+                "It expires in 10 minutes. " + NO_CODE_HELP);
+            renderExternalVerify();
+            document.getElementById('externalCode').focus();
         } catch (err) {
-            // Could not ask (offline, limit, server down): no reader, no claim about
-            // their address. Typing the amount works exactly as it always has.
-            console.warn('roster check unavailable', err);
-            rosterState = { email, committee, state: 'unavailable' };
+            console.warn('code request unavailable', err);
+            showExtEmailNotice('We could not send a code just now. Please try again in a few minutes. ' + NO_CODE_HELP);
+        } finally {
+            rosterBusy = false;
+            btn.disabled = false;
+        }
+    }
+
+    // Six digits typed (spaces and dashes are fine): confirm without needing the button.
+    function onExternalCodeInput() {
+        const digits = (document.getElementById('externalCode').value || '').replace(/[\s\-.]/g, '');
+        if (/^\d{6}$/.test(digits)) verifyExternalCode();
+    }
+
+    async function verifyExternalCode() {
+        if (!isExternalMode || rosterBusy || !rosterState || rosterState.state !== 'code_sent') return;
+        const { email, committee } = rosterState;
+        const code = (document.getElementById('externalCode').value || '').trim();
+        if (!code) { showExtEmailNotice('Type the 6-digit code from the email.'); return; }
+        rosterBusy = true;
+        const btn = document.getElementById('extVerifyBtn');
+        btn.disabled = true;
+        try {
+            const res = await fetch(ROSTER_VERIFY_URL, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ email, committee, code }),
+            });
+            const d = await res.json().catch(() => ({}));
+            if (externalEmailValue() !== email || committeeChoice !== committee) return;
+            if (res.ok && typeof d.pass === 'string') {
+                rosterState = { email, committee, state: 'verified', pass: d.pass, expiresAt: Date.parse(d.expiresAt) || (Date.now() + 3600000) };
+                showExtEmailNotice('Email confirmed. You can submit your claim.');
+                renderExternalVerify();
+                return;
+            }
+            if (res.status === 429) { showExtEmailNotice('Too many tries just now. Please wait a few minutes and try again.'); return; }
+            showExtEmailNotice((d && typeof d.message === 'string') ? d.message
+                : 'That code did not work. Check the digits and the email address, or ask for a new code.');
+        } catch (err) {
+            console.warn('code check unavailable', err);
+            showExtEmailNotice('We could not check the code just now. Please try again in a moment.');
+        } finally {
+            rosterBusy = false;
+            btn.disabled = false;
         }
     }
 
     // A receipt photo was chosen on an expense line in the no-account path.
     // The photo is never touched (it stays on the line); the reader only fills
-    // in a blank amount / description, and only for a recognised address.
+    // in a blank amount / description, and only once the email is confirmed.
     async function onExternalReceiptChosen(input) {
         if (!isExternalMode || !input.files || !input.files[0]) return;
         const file = input.files[0];
         if (!/^image\//.test(file.type)) return;
-        await checkExternalRoster();
-        if (!rosterState || rosterState.state !== 'recognised') return;   // unknown: NO call to the reader
+        const pass = verifiedPass();
+        if (!pass) return;   // email not confirmed yet: NO call to the reader; typing the total still works
         const line = input.closest('.expense-item') || input.parentElement;
         try {
             const blob = await compressImage(file);
@@ -2095,9 +2178,9 @@
             fd.append('receipt', blob, 'receipt.jpg');
             const res = await fetch(CONFIG.receiptOcrUrl + '?submitted_on=' + localToday(), {
                 method: 'POST', body: fd,
-                headers: { 'X-Receipt-Pass': rosterState.pass },
+                headers: { 'X-Receipt-Pass': pass },
             });
-            if (res.status === 401) { rosterState = null; return; }   // pass lapsed; next photo asks again
+            if (res.status === 401) { resetExternalVerify(); showExtEmailNotice('Please confirm your email again to use the receipt reader.'); return; }
             if (!res.ok) return;
             const d = await res.json();
             const amt = line.querySelector('.expense-amount-input');
@@ -2700,9 +2783,19 @@
         // a user token) — they're prompted to email receipts to the approver.
         if (isExternalMode) {
             const submitterName = document.getElementById('externalName').value.trim();
-            const submitterEmail = document.getElementById('externalEmail').value.trim();
+            const submitterEmail = externalEmailValue();
             if (!submitterName) { showToast('Please enter your name.'); btn.disabled = false; btn.innerHTML = 'Submit Claim'; return; }
             if (!submitterEmail) { showToast('Please enter your email.'); btn.disabled = false; btn.innerHTML = 'Submit Claim'; return; }
+            // The claim endpoint requires the pass from the emailed code (it files the claim
+            // under the confirmed address, never the typed one).
+            const pass = verifiedPass();
+            if (!pass) {
+                if (!rosterState || rosterState.state !== 'code_sent') resetExternalVerify();
+                showExtEmailNotice('Please confirm your email address with a code before submitting.');
+                document.getElementById('externalSubmitterCard').scrollIntoView({ behavior: 'smooth', block: 'start' });
+                btn.disabled = false; btn.innerHTML = 'Submit Claim';
+                return;
+            }
 
             const receiptsPresent = expenseData.some(e => e.file);
             const expenseLinesExt = expenseData.map(e =>
@@ -2716,7 +2809,11 @@
                 const res = await fetch(EXTERNAL_SUBMIT_URL, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
+                    // The pass rides in the BODY, not an X-Receipt-Pass header: a new header
+                    // would need a CORS preflight the claim endpoint only allows once it is
+                    // redeployed, and the body works before and after that.
                     body: JSON.stringify({
+                        pass,
                         submitterName,
                         submitterEmail,
                         claimCategory,
@@ -2735,7 +2832,13 @@
                 });
                 if (!res.ok) {
                     const err = await res.json().catch(() => ({ error: res.statusText }));
-                    throw new Error(err.error || err.detail || 'Submission failed');
+                    if (res.status === 401) {
+                        // Pass lapsed or refused: confirm again. The form is kept as it is.
+                        resetExternalVerify();
+                        showExtEmailNotice('Please confirm your email address with a new code, then submit again. Your claim has not been sent yet.');
+                        document.getElementById('externalSubmitterCard').scrollIntoView({ behavior: 'smooth', block: 'start' });
+                    }
+                    throw new Error(err.error || 'Submission failed');
                 }
                 document.getElementById('successFlowType').textContent = 'personal';
                 document.getElementById('successHeading').textContent = 'Claim Submitted';
@@ -3286,8 +3389,15 @@
         // log). Authenticated users go back to the vehicle picker as normal.
         applyCommitteeLock();
         if (isExternalMode) {
-            document.getElementById('externalName').value = '';
-            document.getElementById('externalEmail').value = '';
+            // A confirmed address with time left on its pass stays, so a second claim
+            // does not need a second code; otherwise start clean.
+            if (!verifiedPass()) {
+                document.getElementById('externalName').value = '';
+                document.getElementById('externalEmail').value = '';
+                resetExternalVerify();
+            } else {
+                renderExternalVerify();
+            }
             document.getElementById('externalSubmitterCard').style.display = 'block';
             document.getElementById('mainForm').style.display = 'block';
         } else if (isCommitteeLocked()) {
