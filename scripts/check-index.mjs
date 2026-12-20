@@ -115,5 +115,32 @@ else if (!/integrity="sha384-[A-Za-z0-9+/=]+"/.test(msal[0]) || !/crossorigin="a
   if (!/<signin-logic>/.test(html) || !/<\/signin-logic>/.test(html)) fail("signin-logic markers missing (scripts/signin-logic.test.mjs extracts that block)");
 }
 
+// ---- M9 (security review 2026-12-19): token cache, framing, raw list values ----
+{
+  // MSAL keeps its tokens (Sites.ReadWrite.All) in sessionStorage, never localStorage.
+  const cache = /cacheLocation:\s*'([^']+)'/.exec(html);
+  if (!cache) fail("MSAL cacheLocation not found");
+  else if (cache[1] !== "sessionStorage") fail(`MSAL cacheLocation is '${cache[1]}' - must be 'sessionStorage'`);
+
+  // The frame guard hides the page by default and must run before anything else loads.
+  const guard = html.indexOf('<style id="frameGuard">');
+  const msalAt = html.search(/<script\b[^>]*src="https:\/\/alcdn\.msauth\.net/i);
+  if (guard < 0) fail('frame guard <style id="frameGuard"> missing');
+  else if (msalAt >= 0 && guard > msalAt) fail("frame guard must come before the MSAL <script>");
+  if (!/window\.top\s*!==\s*window\.self/.test(html)) fail("frame guard no longer compares window.top with window.self");
+  if (!/sameOriginParent/.test(html)) fail("frame guard must exempt a same-origin parent (MSAL silent renewal frame)");
+
+  // Church names come from a SharePoint list: no markup, no inline handlers.
+  for (const name of ["renderChurchList", "renderChurchTags"]) {
+    const body = functionBody(html, name);
+    if (!body) { fail(`${name}() not found - update scripts/check-index.mjs if it was renamed`); continue; }
+    if (/\$\{\s*name\s*\}/.test(body)) fail(`${name}() interpolates a church name into a template`);
+    if (/on(change|click)\s*=\s*["'`]/i.test(body)) fail(`${name}() builds an inline event handler from list data`);
+  }
+
+  // A list value used in a class attribute goes through cssToken().
+  if (/class="[^"]*status-\$\{(?!cssToken\()/.test(html)) fail("status-${...} class built from list data without cssToken()");
+}
+
 if (failed) process.exit(1);
 console.log(`index.html OK (${checked} inline script(s) syntax-checked)`);

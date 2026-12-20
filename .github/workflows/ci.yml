@@ -19,4 +19,6 @@ jobs:
       - run: node scripts/check-index.mjs
       # Pure sign-in decision logic (pop-up vs redirect, redirect URI).
       - run: node --test scripts/signin-logic.test.mjs
+      # Clickjacking guard: shown top-level and in MSAL's same-origin frame, hidden when framed elsewhere.
+      - run: node --test scripts/frame-guard.test.mjs
       # Future tests go here (e.g. node --test "test/*.mjs") once the repo has any.

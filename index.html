@@ -21,6 +21,30 @@
       appears that connect-src does not name.
     -->
     <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline' https://alcdn.msauth.net; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src https://graph.microsoft.com https://cmacmd.sharepoint.com https://*.sharepoint.com https://*.svc.ms https://login.microsoftonline.com https://receipt-processor-eight.vercel.app https://dashboard.canadianmidwest.ca https://sgoxvyjbyqtvsfurkllf.supabase.co; frame-src 'self' https://login.microsoftonline.com; base-uri 'self'; form-action 'none'; object-src 'none'">
+    <!--
+      Clickjacking guard (security review 2026-12-19, M9). GitHub Pages cannot send
+      X-Frame-Options or CSP frame-ancestors, and a <meta> CSP cannot carry frame-ancestors,
+      so the page hides itself by default and only shows when it is NOT framed by another site.
+      A SAME-ORIGIN parent is allowed on purpose: MSAL's silent token renewal loads this very
+      page in a hidden iframe on this origin, and busting out of that would hijack the tab.
+      A framed copy (or a sandboxed frame with scripts off) stays invisible.
+    -->
+    <style id="frameGuard">html { display: none !important; }</style>
+    <script>
+        (function () {
+            var framed = true, sameOriginParent = false;
+            try { framed = window.top !== window.self; } catch (e) { framed = true; }
+            if (framed) {
+                try { sameOriginParent = window.top.location.origin === window.location.origin; } catch (e) { sameOriginParent = false; }
+            }
+            if (!framed || sameOriginParent) {
+                var g = document.getElementById('frameGuard');
+                if (g) g.parentNode.removeChild(g);
+                return;
+            }
+            try { window.top.location.replace(window.location.href); } catch (e) { /* stays hidden */ }
+        })();
+    </script>
     <script src="https://alcdn.msauth.net/browser/2.38.0/js/msal-browser.min.js"
             integrity="sha384-mz+8Q3jA4XBFbnyAsyQegn/0LHvziH7qHLBa9GzcU3HzeWj9J16SXM5S+TsmPBy0"
             crossorigin="anonymous"></script>
@@ -1883,10 +1907,30 @@
             redirectUri: normalizeRedirectUri(window.location.origin, window.location.pathname),
         },
         cache: {
-            cacheLocation: 'localStorage',
+            // M9: the token carries Sites.ReadWrite.All. sessionStorage keeps it to this tab and
+            // drops it when the tab or home-screen app closes, instead of leaving it (and its
+            // refresh token) on the device indefinitely. The redirect fallback already depends on
+            // sessionStorage surviving the round-trip to Microsoft (RESUME_KEY, REDIRECT_MARK).
+            cacheLocation: 'sessionStorage',
             storeAuthStateInCookie: true,
         }
     };
+
+    // One-time clean-up of the MSAL cache this page used to keep in localStorage. Nothing else
+    // on this origin uses localStorage, so every MSAL-shaped key here is a stale token or account.
+    (function purgeLegacyMsalLocalStorage() {
+        try {
+            const cid = String(CONFIG.clientId || '').toLowerCase();
+            const stale = [];
+            for (let i = 0; i < localStorage.length; i++) {
+                const k = localStorage.key(i) || '';
+                const lk = k.toLowerCase();
+                if (lk.startsWith('msal.') || lk.includes('login.windows.net') ||
+                    lk.includes('login.microsoftonline.com') || (cid && lk.includes(cid))) stale.push(k);
+            }
+            stale.forEach(k => localStorage.removeItem(k));
+        } catch (e) { /* storage unavailable: nothing to purge */ }
+    })();
 
     const msalInstance = new msal.PublicClientApplication(msalConfig);
     // Must run before ANY other MSAL call (getAllAccounts, acquireToken*): it consumes the
@@ -3214,11 +3258,15 @@
             const item = document.createElement('div');
             const isSelected = selectedChurches.has(name);
             item.className = 'church-list-item' + (isSelected ? ' selected' : '');
-            const safeName = name.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-            item.innerHTML = `
-                <input type="checkbox" ${isSelected ? 'checked' : ''}
-                       onchange="toggleChurch('${safeName}', this.checked)">
-                <span>${name}</span>`;
+            // M9: church names come from a SharePoint list — text and a listener, never markup
+            // or an inline handler (an inline JS string can be broken out of with an entity).
+            const box = document.createElement('input');
+            box.type = 'checkbox';
+            box.checked = isSelected;
+            box.addEventListener('change', () => toggleChurch(name, box.checked));
+            const label = document.createElement('span');
+            label.textContent = String(name);
+            item.append(box, label);
             list.appendChild(item);
         });
     }
@@ -3245,8 +3293,14 @@
         selectedChurches.forEach(name => {
             const tag = document.createElement('span');
             tag.className = 'church-tag';
-            const safeName = name.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-            tag.innerHTML = `${name} <button class="remove-tag" onclick="toggleChurch('${safeName}', false)">&times;</button>`;
+            // M9: text node + listener, as in renderChurchList().
+            tag.append(document.createTextNode(String(name) + ' '));
+            const remove = document.createElement('button');
+            remove.type = 'button';
+            remove.className = 'remove-tag';
+            remove.innerHTML = '&times;';
+            remove.addEventListener('click', () => toggleChurch(name, false));
+            tag.appendChild(remove);
             container.appendChild(tag);
         });
     }
@@ -3705,9 +3759,11 @@
         const n = Math.abs(delta);
         // Only offer the swap when the server found one AND it is a swap away
         // from the date currently in the field.
-        const alt = (receiptDateCheck && receiptDateCheck.status === 'swap-likely' &&
+        const altRaw = (receiptDateCheck && receiptDateCheck.status === 'swap-likely' &&
             receiptDateCheck.alternate && receiptDateCheck.date === current)
             ? receiptDateCheck.alternate : null;
+        // It is placed inside an inline onclick string, so only a plain ISO date may pass (M9).
+        const alt = (typeof altRaw === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(altRaw)) ? altRaw : null;
 
         box.style.display = 'block';
         box.className = 'date-check';
@@ -4340,6 +4396,8 @@
     // data: value in a SharePoint field must not become a clickable href.
     function safeHttpsUrl(u){ try{ return new URL(String(u==null?'':u)).protocol==='https:' ? String(u) : ''; }catch(e){ return ''; } }
     function reconEsc(s){ return (s==null?'':String(s)).replace(/[&<>"]/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+    // A list value used as part of a class name: letters, digits, _ and - only (M9).
+    function cssToken(s){ return (s==null?'':String(s)).toLowerCase().replace(/[^a-z0-9_-]/g,''); }
 
     function hideAllReceiptViews(){
         ['vehicleSelectScreen','mainForm','districtForm','receiptCaptureView','successScreen','reconciliationDashboard','approvalDashboard','consoleDenied']
@@ -4526,7 +4584,7 @@
                 : '';
             return `<tr class="main-row${voided?' is-void':''}" id="row-${r.id}" onclick="toggleReconRow('${r.id}', event)">
                 <td class="chk" onclick="event.stopPropagation()"><input type="checkbox"${checked} onchange="toggleReconSelect('${r.id}')"></td>
-                <td><span class="status-badge status-${st}">${reconEsc(f.Status||'submitted')}</span>${noReceiptBadge(f)}</td>
+                <td><span class="status-badge status-${cssToken(st)}">${reconEsc(f.Status||'submitted')}</span>${noReceiptBadge(f)}</td>
                 <td>${reconEsc(f.ReceiptRef)}</td>
                 <td>${reconEsc((f.ReceiptDate||'').slice(0,10))}</td>
                 <td>${reconEsc(f.Vendor)}</td>
@@ -4778,7 +4836,7 @@
                     ${claimableGst(f)>0?`GST claimed by override: ${reconEsc(f.GSTOverrideReason)}`:'No GST is claimed on it. Entering GST here counts as an override and asks for a reason.'}
                     Changing the province won’t recompute the tax.</div>`:''}
                 <div class="fld full"><label>Vendor</label><input id="ed-Vendor-${id}" value="${v('Vendor')}"></div>
-                <div class="fld"><label>Date</label><input type="date" id="ed-ReceiptDate-${id}" value="${(f.ReceiptDate||'').slice(0,10)}"></div>
+                <div class="fld"><label>Date</label><input type="date" id="ed-ReceiptDate-${id}" value="${reconEsc((f.ReceiptDate||'').slice(0,10))}"></div>
                 <div class="fld"><label>Province</label><select id="ed-Province-${id}" onchange="reconRecalcForm('${id}')">${provOpts}</select></div>
                 <div class="fld"><label>Subtotal ($)</label><input type="number" step="0.01" id="ed-Subtotal-${id}" value="${n('Subtotal')}"></div>
                 <div class="fld"><label>GST ($)</label><input type="number" step="0.01" id="ed-GSTAmount-${id}" value="${n('GSTAmount')}"></div>
@@ -5848,7 +5906,7 @@
         if(!rows.length){ body.innerHTML=warn+`<tr><td colspan="${cols}" class="recon-empty">${q?'No batches match.':`No ${hist?'past':'pending'} batches.`}</td></tr>`; return; }
         const money=v=>{const n=parseFloat(v);return isNaN(n)?'':'$'+n.toFixed(2);};
         body.innerHTML=warn+rows.map(b=>{ const f=b.f, st=(f.Status||'').toLowerCase(), fc=parseInt(f.FlagCount)||0;
-            const badge=`<td><span class="status-badge status-${st==='pending_approval'?'submitted':st}">${reconEsc(f.Status||'')}</span></td>`;
+            const badge=`<td><span class="status-badge status-${cssToken(st==='pending_approval'?'submitted':st)}">${reconEsc(f.Status||'')}</span></td>`;
             return `<tr class="main-row" onclick="openBatchDetail('${b.id}')">
                 <td>${reconEsc(f.BatchRef||f.Title)}</td><td>${reconEsc(batchPeriod(f))}</td><td>${reconEsc(f.PreparedBy)}</td>
                 <td class="num">${reconEsc(f.ReceiptCount||'')}</td><td class="num">${money(f.TotalAmount)}</td><td class="num">${money(f.TotalGST)}</td>`+
