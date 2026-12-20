@@ -1137,6 +1137,10 @@
         // OCR endpoint (receipt-processor Vercel project, deployed 2026-06-14).
         receiptOcrUrl: 'https://receipt-processor-eight.vercel.app/api/process-receipt',
         receiptIngestUrl: 'https://receipt-processor-eight.vercel.app/api/ingest-mail',
+        // M7 (security review 2026-12-19): calls to the receipt processor carry a token for ITS
+        // OWN API ("CMD Receipt Processor API"), never the Graph token. That token is useless
+        // against SharePoint or mail, and the processor verifies its signature itself.
+        receiptApiScope: 'api://9a80d198-f50d-47ee-9d13-44e2c2ba75b8/Receipts.Submit',
         // Entra security groups for receipt role routing (created 2026-06-16, spec §4).
         receiptGroups: {
             submitters: '8765a926-e6c4-4349-be0a-287ab0c137fa',
@@ -2375,9 +2379,10 @@
     }
 
     // THE token helper: silent -> pop-up -> redirect (pop-up class failures only).
-    // Sets accessToken. Every call site uses this; nothing else calls acquireToken*.
-    async function acquireToken(account) {
-        const req = { scopes: loginRequest.scopes, account: account || currentUser };
+    // acquireToken() (Graph, sets accessToken) and processorToken() (the receipt processor's
+    // own API) both go through it; nothing else calls acquireToken*.
+    async function acquireTokenFor(scopes, account) {
+        const req = { scopes, account: account || currentUser };
         let resp;
         try {
             resp = await msalInstance.acquireTokenSilent(req);
@@ -2394,8 +2399,20 @@
             }
         }
         ssDel(REDIRECT_MARK);
+        return resp;
+    }
+    // Graph (SharePoint lists/files, /me). The page's own SharePoint work uses this.
+    async function acquireToken(account) {
+        const resp = await acquireTokenFor(loginRequest.scopes, account);
         accessToken = resp.accessToken;
         return resp;
+    }
+    // A fresh token for the receipt processor (M7). Kept apart from accessToken on purpose:
+    // the Graph token is never sent to the processor. Admin consent for this scope is granted
+    // tenant-wide, so after sign-in this is normally silent.
+    async function processorToken() {
+        const resp = await acquireTokenFor([CONFIG.receiptApiScope]);
+        return resp.accessToken;
     }
 
     async function signIn() {
@@ -3675,12 +3692,13 @@
                 (CONFIG.receiptOcrUrl.includes('?') ? '&' : '?') +
                 'submitted_on=' + localToday();
             // The reader spends district AI credit, so it wants to know who is asking:
-            // the signed-in user's Microsoft token (a fresh one — the capture can
-            // outlive the token acquired at sign-in).
-            try { await refreshAccessToken(); } catch (e) { console.warn('token refresh before OCR failed', e); }
+            // a token for the reader's own API (M7) — not the Graph token — fetched fresh,
+            // because the capture can outlive the token acquired at sign-in.
+            let apiToken = null;
+            try { apiToken = await processorToken(); } catch (e) { console.warn('reader token unavailable', e); }
             const res = await fetch(ocrUrl, {
                 method: 'POST', body: fd,
-                headers: { 'Authorization': `Bearer ${accessToken}` },
+                headers: apiToken ? { 'Authorization': `Bearer ${apiToken}` } : {},
             });
             if (!res.ok) throw new Error('OCR_HTTP_' + res.status);
             data = await res.json();
@@ -4419,15 +4437,18 @@
     //
     // NOTE ON AUTH: this page is served publicly from expenses.canadianmidwest.ca,
     // so the ingest shared secret must never appear in this file. We send the
-    // signed-in user's own Graph access token instead; the endpoint verifies it
-    // by calling Graph with it and checks the UPN against its own allowlist.
+    // signed-in user's own token for the processor's API (M7 — not the Graph token);
+    // the endpoint verifies its signature locally and checks the UPN against its allowlist.
     async function runIngestNow(){
         const btn=document.getElementById('btnIngestNow');
         if(btn){ btn.disabled=true; btn.textContent='Ingesting…'; }
         try{
+            let apiToken;
+            try{ apiToken=await processorToken(); }
+            catch(e){ console.warn('ingest token unavailable', e); showToast('Sign-in expired — please reload and try again.'); return; }
             const res=await fetch(CONFIG.receiptIngestUrl,{
                 method:'POST',
-                headers:{ 'Authorization':`Bearer ${accessToken}` }
+                headers:{ 'Authorization':`Bearer ${apiToken}` }
             });
             const txt=await res.text();
             let d={}; try{ d=JSON.parse(txt); }catch{}
